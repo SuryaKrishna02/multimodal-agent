@@ -545,6 +545,8 @@ ol.pieces li .n { font-family: var(--font-mono); font-size: 20px; color: var(--m
 ol.pieces li .ipa { grid-column: 2 / 4; font-size: 21px; color: var(--ink-2); }
 /* Manifest and config panes */
 pre.json-view { margin: 0; padding: 14px 18px; font-family: var(--font-mono); font-size: 22px; line-height: 1.38; background: #0B1530; color: #E3E9FC; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Several servers in one config: smaller text, so the pane stays inside the interactive box */
+pre.json-view.dense { font-size: 18px; }
 pre.json-view .chg { background: rgba(255, 119, 89, 0.32); border-radius: 3px; }
 ul.verdict { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
 ul.verdict li { margin: 0; background: #FFFFFF; border: 2px solid var(--line); border-left: 8px solid #16A34A; border-radius: 8px; padding: 10px 16px; font-size: 25px; line-height: 1.35; }
@@ -580,7 +582,7 @@ body.flow #s-wake2 .pair-grid { grid-template-columns: 1fr; }
 #s-run .point > span { font-size: 27px; }
 body.flow .sim-two, body.flow .stats.spread { grid-template-columns: 1fr; }
 body.flow .scen button { font-size: 15px; padding: 6px 12px; }
-body.flow pre.sim-out, body.flow pre.json-view, body.flow ol.pieces li, body.flow ul.verdict li { font-size: 14px; }
+body.flow pre.sim-out, body.flow pre.json-view, body.flow pre.json-view.dense, body.flow ol.pieces li, body.flow ul.verdict li { font-size: 14px; }
 body.flow .next-cards.three { grid-template-columns: 1fr; }
 /* Recap of Part 2: few words, so larger text fills the slide */
 /* Recap of Parts 1 and 2 */
@@ -1704,10 +1706,11 @@ const SIM = {
   const view = document.getElementById('mcp-json'), out = document.getElementById('mcp-out');
   SIM.cases(root, key => {
     const cfg = { mcpServers: Object.fromEntries(CASES[key].map(n => [n, S[n]])) };
-    // One line per server, so five servers still fit; parse() reads the same text.
+    // One line per server; parse() reads the same text. With more than one server, the text is smaller so it fits.
     const one = v => JSON.stringify(v).replace(/,"/g, ', "').replace(/":/g, '": ').replace(/^\{/, '{').replace(/,\[/g, ', [');
     const text = '{"mcpServers": {\n' + Object.entries(cfg.mcpServers).map(([n, e]) => `  "${n}": ${one(e)}`).join(',\n') + '\n}}';
     view.textContent = text;
+    view.classList.toggle('dense', CASES[key].length > 1);
     try {
       out.innerHTML = parse(text).map(s => {
         const refs = Object.values(s.env).map(v => v.match(ENV_REF)[1]);
