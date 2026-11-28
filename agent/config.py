@@ -63,6 +63,9 @@ VIDEO_MAX_S = 60  # Gemma 4 guidance: up to 60 s of video at 1 fps
 # --- Brain -------------------------------------------------------------------
 MAX_OUTPUT_TOKENS = 1024
 MAX_TOOLS_PER_REQUEST = 5  # small tool list per request: E4B degrades with many
+# Earlier user messages that also choose the tools. A follow-up such as "Sure." or "for 7:15" matches no tool by
+# itself, so without them the tool the conversation is about (add_reminder) dropped out of the list.
+TOOL_CONTEXT_TURNS = 3
 TOOL_RETRIES = 2  # re-ask the model after an invalid tool call
 MEMORY_TOP_K = 3  # memories injected into each prompt
 
@@ -99,6 +102,7 @@ CHECKPOINT_DB = RUNTIME / "checkpoints.sqlite"
 DAEMON_TICK_S = 1.0  # main loop period: look at the schedule and the job queue
 DAEMON_HEARTBEAT_S = 5.0  # the daemon writes "alive" this often; 3 missed beats = not running
 DAEMON_LOG = RUNTIME / "daemon.log"
+DAEMON_START_WAIT_S = 30.0  # `daemon start` and `dashboard` wait this long for the first heartbeat of a new daemon
 EVENTS_KEEP = 50_000  # events kept in the event log; older ones are deleted once a day
 EVENTS_PAGE = 2000  # most events one poll returns (the dashboard's first poll)
 # name -> (job kind, when). "every <s>" runs on an interval, "at HH:MM" once a day.
@@ -128,6 +132,85 @@ EVOLVE_GATE_MAX_INVENTED = 0  # distinct names or numbers the new version may in
 
 # --- Tools -------------------------------------------------------------------
 WORKSPACE = Path(os.environ.get("AGENT_WORKSPACE", ROOT / "data" / "workspace"))
+
+# --- Voice out (Session 3) ----------------------------------------------------
+# Kokoro-82M through kokoro-onnx on the CPU, so the GPU stays free for Gemma. Measured on the M4 (2026-11-24): int8
+# writes 1 s of speech in 0.11 s, the full-precision file in 0.23 s, and both had the same word error rate through
+# Whisper. Model files are pinned in agent/pins.py (setup group "tts").
+TTS_DIR = MODELS / "kokoro"
+TTS_MODEL = TTS_DIR / "kokoro-v1.0.int8.onnx"
+TTS_VOICES = TTS_DIR / "voices-v1.0.bin"
+TTS_VOICE = "am_michael"  # US male; one of the 54 voices in voices-v1.0.bin; `python cli.py say --voices` lists them
+TTS_LANG = "en-us"  # espeak-ng language code for the phonemes
+TTS_SPEED = 1.0
+TTS_SAMPLE_RATE = 24000  # what Kokoro writes
+TTS_PROVIDERS = ["CPUExecutionProvider"]  # onnxruntime providers; CoreML is available on macOS but not measured yet
+TTS_MAX_CHUNK_CHARS = 160  # a sentence longer than this is cut at a comma
+# The first piece is cut shorter, because the time to first audio grows with its length (M4, after a few seconds idle:
+# 20 characters 0.21 s, 52 characters 0.35 to 0.45 s).
+TTS_FIRST_CHUNK_CHARS = 60
+# Words that espeak-ng says wrong, as IPA for Kokoro, for example {"word": "wˈɜːd"}. None for now: espeak says
+# "Jarvis" right.
+PRONUNCIATIONS: dict[str, str] = {}
+VOICE_DIR = RUNTIME / "voice"  # one folder of WAV chunks per utterance; the dashboard tab fetches them from here
+VOICE_KEEP = 40  # utterance folders kept; older ones are deleted
+VOICE_TAB_FILE = RUNTIME / "voice_tab.json"  # the dashboard tab that plays audio writes its heartbeat here
+VOICE_TAB_ALIVE_S = 4.0  # a tab without a heartbeat for this long is gone, and speech plays on this machine instead
+VOICE_POLL_S = 0.05  # how often voice code looks for a new audio chunk or a stop request
+VOICE_FADE_MS = 30  # the tab fades out over this many milliseconds when speech is stopped
+# Time budget of one spoken turn, in seconds. The voice eval and the Voice tab compare measured times with it.
+LATENCY_BUDGET = {
+    "wake": 0.3,  # wake word fires after the phrase ends
+    "end_of_speech": 0.6,  # VAD silence that ends the request
+    "stt": 0.9,  # Whisper on a 3 s request (Session 2: real-time factor 0.30)
+    "reply": 2.5,  # Gemma 4 E4B reply with one tool call
+    "tts_first": 0.4,  # Kokoro writes the first sentence
+    "to_tab": 0.15,  # chunk reaches the tab and starts playing
+    "stop": 0.3,  # stop trigger to silence
+}
+
+# --- Wake word (Session 3) ---------------------------------------------------
+# "Hey Jarvis": openWakeWord's pretrained classifier (release v0.5.1, pinned in agent/pins.py, group `wake`). Upstream
+# trained it on about 200,000 synthetic clips (WaveGlow and VITS voices, its model card), so nothing is trained here.
+WAKE_DIR = MODELS / "wakeword"
+WAKE_MODEL = WAKE_DIR / "hey_jarvis_v0.1.onnx"  # the classifier; the two frozen feature models sit beside it
+# Score per 80 ms frame that counts as a wake. openWakeWord's default is 0.5. Check it with the wake eval, and with your
+# own recordings (`python cli.py evals add wake`), before you change it.
+WAKE_THRESHOLD = 0.5
+WAKE_REFRACTORY_S = 2.0  # after a wake, ignore the phrase for this long, so one "Hey Jarvis" wakes once
+# Second stage. A score from WAKE_CHECK_THRESHOLD up to WAKE_THRESHOLD is a "maybe": Whisper reads the last
+# WAKE_CHECK_S of audio, and a heard word close to WAKE_NAME makes it a wake. The model was trained on synthetic voices
+# only: on 2026-11-27 the user's own "Hey Jarvis" peaked at 0.12 to 0.49 (5 phrases, 3 mics, none woke at 0.5), and
+# Whisper heard "Jarvis" in 4 of 5. None = the model alone decides.
+WAKE_CHECK_THRESHOLD: float | None = 0.1
+WAKE_CHECK_DELAY_S = 0.3  # wait this long after the first "maybe" frame, so the audio holds the end of the phrase
+WAKE_CHECK_S = 2.0  # seconds of audio that Whisper reads (the phrase takes about 0.8 s)
+WAKE_NAME = "jarvis"
+# difflib ratio of a heard word to WAKE_NAME that counts: "Javis" 0.91, "Jervis" and "Jarvas" 0.83 count. "Travis" and
+# "Cervis" (Whisper, once in the user's 5 clips) are both 0.67: at 0.66 the eval's "Hey Travis" clips woke it 3 times.
+WAKE_NAME_SIMILARITY = 0.7
+VOICE_REQUEST_WAIT_S = 5.0  # after a wake, give up if no speech starts within this time
+# Conversation: after the reply has played, listen this long for a follow-up request without the wake word.
+# 0 turns it off. The dashboard's "Conversation" switch turns it off and on while it runs.
+VOICE_FOLLOW_UP_S = 8.0
+VOICE_ECHO_TAIL_S = 0.5  # after the reply ends, wait this long before listening: speaker delay and room echo
+VOICE_REQUEST_MAX_S = 15.0  # a spoken request ends here even without a pause
+# Kokoro voices that say the phrase in the synthetic wake eval (and the OS voices). Kokoro came out after the model
+# (2023), so every Kokoro voice is new to it.
+WAKE_EVAL_VOICES = ("af_nicole", "am_puck", "bf_lily", "bm_lewis", "hf_beta", "am_echo")
+
+# --- MCP and native skills (Session 3) ----------------------------------------
+MCP_CONFIG = RUNTIME / "mcp.json"  # the pasted mcpServers config, the enabled tools and their tiers (git-ignored)
+MCP_DEFAULT_TIER = "confirm"  # every MCP tool starts here: a server's annotations are hints from code we do not control
+MCP_CONNECT_TIMEOUT_S = 60.0  # start a server and list its tools (npx and uvx may download the server first)
+MCP_CALL_TIMEOUT_S = 60.0  # one tool call
+REMINDERS_SERVER = "reminders"  # the name of the reminders MCP server in the config; the daemon polls it
+REMINDER_POLL_S = 15.0  # how often the daemon asks the reminders server which reminders are due
+ALERT_COOLDOWN_S = 300.0  # proactive output: an alert with the same key is not repeated within this time
+# Task 5: the screen watcher looks every WATCH_EVERY_S, skips a screen that did not change (SCREEN_CHANGE_THRESHOLD),
+# and asks Gemma whether WATCH_CONDITION is on screen.
+WATCH_EVERY_S = 5.0
+WATCH_CONDITION = "a test run that failed: failing tests, a FAILED summary, or a traceback from a test"
 
 # --- Interfaces --------------------------------------------------------------
 DASHBOARD_PORT = 8765
@@ -175,4 +258,18 @@ THRESHOLDS = {
     "task4.test_gain": (">=", 0.10),  # held-out days: the reflection never saw them
     "task4.regression_rate": ("<=", 0.10),
     "task4.locked_edits": ("<=", 0),
+    # Session 3. Set before the first run, from the plan the user approved on 2026-11-24; not tuned to the results.
+    "tts.first_audio_p95_s": ("<=", 0.8),
+    "tts.wer": ("<=", 0.10),
+    "voice_stop.stop_p95_ms": ("<=", 300.0),
+    "wake.miss_rate": ("<=", 0.10),
+    "wake.false_wakes_per_hour": ("<=", 0.5),
+    "proactive.false_alert_rate": ("<=", 0.10),
+    "proactive.missed_alert_rate": ("<=", 0.10),
+    "skills.fire_recall": (">=", 0.80),
+    "skills.false_fire_rate": ("<=", 0.10),
+    "mcp_select.sel_acc_40": (">=", 0.80),
+    "task5.detect_rate": (">=", 0.80),
+    "task5.false_alert_rate": ("<=", 0.10),
+    "task6.success_rate": (">=", 0.80),
 }

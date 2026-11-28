@@ -1,7 +1,7 @@
 """Command line for the agent. Run `python cli.py -h` for the list.
 
     python cli.py serve                       start both model servers and wait
-    python cli.py dashboard                   start the dashboard on http://127.0.0.1:8765
+    python cli.py dashboard [--no-daemon]     the dashboard on http://127.0.0.1:8765, with the daemon (Ctrl-C stops both)
     python cli.py note                        Task 1: record a voice note (Enter to stop)
     python cli.py note --file note.wav        Task 1 from a file
     python cli.py look                        Task 2: screenshot now -> explanation + fix
@@ -26,6 +26,11 @@ Session 2 (always on and learning):
     python cli.py feedback 3 --bad "too long"          Task 4: feedback on brief 3
     python cli.py evolve reflect|versions|diff A B|rollback N|simulate --rounds 3
 
+Session 3 (voice, bolt-ons):
+    python cli.py say "Hello, I am Jarvis."           speak through the dashboard tab if Voice is on there, else here
+    python cli.py say --local "..." | --voices         force this machine's speakers | list the Kokoro voices
+    python cli.py wake test                            listen for "Hey Jarvis": print each wake, "maybe" and check
+
 Everything OS- or GPU-specific lives in agent/platforms/ and agent/accel/. Commands here call
 those plug-ins and never branch on the OS. Force a choice with AGENT_PLATFORM=<name> / AGENT_ACCEL=<name>.
 """
@@ -33,8 +38,10 @@ those plug-ins and never branch on the OS. Force a choice with AGENT_PLATFORM=<n
 import argparse
 import contextlib
 import json
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from agent import config, serving
@@ -82,12 +89,101 @@ def cmd_stop(_a):
     serving.embed_server().stop()
 
 
-def cmd_dashboard(_a):
-    """`dashboard`: run the web dashboard on localhost."""
+def cmd_dashboard(a):
+    """`dashboard`: run the web dashboard on localhost, and the daemon with it unless `--no-daemon`.
+
+    If no daemon runs, the command starts one. Ctrl-C then stops what this command started: the dashboard, the
+    daemon and the model servers. A daemon that already ran (the login item, or `daemon start`) keeps running, and
+    so do the model servers that it uses. A model server that already ran (another dashboard, `serve`) stays up.
+
+    Args:
+        a (argparse.Namespace): Parsed arguments with `no_daemon`.
+    """
     import uvicorn
 
-    print(f"Dashboard: http://127.0.0.1:{config.DASHBOARD_PORT}")
-    uvicorn.run("dashboard.server:app", host="127.0.0.1", port=config.DASHBOARD_PORT, log_level="warning")
+    from agent import daemon
+    from dashboard import server
+
+    st, own = daemon.status(), None
+    up = {s.name for s in (serving.llm_server(), serving.embed_server()) if s.running_model()}
+    if st["alive"]:
+        print(f"The daemon already runs (pid {st['pid']}). It keeps running after the dashboard stops.")
+    elif not a.no_daemon:
+        own = start_daemon()
+        print(f"Daemon started (pid {own}); log: {config.DAEMON_LOG}" if own else f"No daemon; see {config.DAEMON_LOG}")
+    server.state["daemon_starts_models"] = own is not None
+    print(f"Dashboard: http://127.0.0.1:{config.DASHBOARD_PORT}. Ctrl-C stops it and what it started.")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # uvicorn sends SIGTERM again after its shutdown
+    try:
+        with contextlib.suppress(KeyboardInterrupt):  # uvicorn raises the Ctrl-C again after its shutdown
+            uvicorn.run(server.app, host="127.0.0.1", port=config.DASHBOARD_PORT, log_level="warning")
+    finally:
+        stop_started(own, up)
+
+
+def start_daemon() -> int | None:
+    """Start the daemon in the background and wait for its first heartbeat.
+
+    Returns:
+        int | None: The process id of the daemon, or None if it exited or did not beat in time (its log says why).
+    """
+    from agent import daemon, platforms
+
+    cmd = [sys.executable, str(config.ROOT / "cli.py"), "daemon", "run"]
+    pid = platforms.current().spawn_background(cmd, config.ROOT, config.DAEMON_LOG)
+    deadline = time.monotonic() + config.DAEMON_START_WAIT_S
+    while time.monotonic() < deadline and running(pid):
+        if daemon.status().get("pid") == pid:
+            return pid
+        time.sleep(0.2)
+    return None
+
+
+def running(pid: int) -> bool:
+    """Return whether a process runs. A child that exited and was not reaped yet does not run.
+
+    Args:
+        pid (int): The process id.
+
+    Returns:
+        bool: True if the process runs.
+    """
+    import psutil
+
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+def stop_started(pid: int | None, up: set[str]) -> None:
+    """Stop what `dashboard` started: its daemon, then the model servers that no daemon or other process uses.
+
+    Args:
+        pid (int | None): The daemon that `dashboard` started, or None.
+        up (set[str]): Names of the model servers that ran before `dashboard` started. They stay up.
+    """
+    import psutil
+
+    from agent import daemon
+
+    if pid and running(pid):
+        print(f"Stopping the daemon (pid {pid}). It finishes its current job first; Ctrl-C again kills it.")
+        proc = psutil.Process(pid)
+        proc.terminate()
+        try:
+            proc.wait()
+        except KeyboardInterrupt:
+            proc.kill()
+            proc.wait()
+    if (st := daemon.status())["alive"]:
+        return print(f"The daemon (pid {st['pid']}) still runs, so the model servers stay up.")
+    for s in (serving.llm_server(), serving.embed_server()):
+        if s.name in up:
+            print(f"The {s.name} server ran before the dashboard, so it stays up.")
+        else:
+            s.stop()
+            print(f"The {s.name} server stopped.")
 
 
 def record_until_enter():
@@ -232,10 +328,7 @@ def cmd_daemon(a):
         if (other := daemon.Daemon(models=not a.no_models).run()) is not None:
             print(f"another daemon already runs (pid {other}), so this one exits")
     elif a.action == "start":
-        if st["alive"]:
-            return print(f"already running (pid {st['pid']})")
-        pid = plat.spawn_background(cmd, config.ROOT, config.DAEMON_LOG)
-        print(f"started (pid {pid}); log: {config.DAEMON_LOG}")
+        daemon_start(st)
     elif a.action in ("stop", "kill"):
         stop_daemon(st, kill=a.action == "kill")
     elif a.action == "install":
@@ -247,6 +340,18 @@ def cmd_daemon(a):
         print("removed" if plat.uninstall_autostart(config.AUTOSTART_LABEL) else "no login item was installed")
     else:
         show(st)
+
+
+def daemon_start(st: dict) -> None:
+    """`daemon start`: start the daemon in the background, unless one runs.
+
+    Args:
+        st (dict): The result of `daemon.status()`.
+    """
+    if st["alive"]:
+        return print(f"already running (pid {st['pid']})")
+    pid = start_daemon()
+    print(f"started (pid {pid}); log: {config.DAEMON_LOG}" if pid else f"did not start; see {config.DAEMON_LOG}")
 
 
 def stop_daemon(st: dict, kill: bool) -> None:
@@ -434,6 +539,76 @@ def get_parent(evolve) -> int:
     return v["parent"] or v["id"]
 
 
+def cmd_say(a):
+    """`say`: speak a text with Kokoro, through the dashboard tab when Voice is on there, else on this machine.
+
+    Args:
+        a (argparse.Namespace): Parsed arguments with `text`, `voice`, `local` and `voices`.
+    """
+    from agent.voice import speaker, tts
+
+    if a.voices:
+        print("\n".join(tts.voices()))
+        return
+    if not a.text:
+        sys.exit('nothing to say: python cli.py say "Hello"')
+    show(speaker.speak(" ".join(a.text), reason="cli.py say", voice=a.voice, route="local" if a.local else None))
+
+
+def _test_wake(seconds: float) -> None:
+    """Listen on the microphone and print each wake, each "maybe" score and what the second stage heard."""
+    import time
+
+    import sounddevice as sd
+
+    from agent import events
+    from agent.voice import wake
+
+    def check(samples) -> bool:
+        woke = wake.said_name(samples)
+        heard = events.last("voice.wake_check") or {}
+        print(f'  check  Whisper heard "{heard.get("text", "")}": {"wake" if woke else "no wake"}')
+        return woke
+
+    detector, end = wake.Detector(confirm=check), time.monotonic() + seconds
+    print(f'Listening for {seconds:.0f} s. Say "Hey Jarvis". Ctrl-C stops.')
+    with sd.InputStream(samplerate=config.SAMPLE_RATE, channels=1, dtype="float32", blocksize=wake.FRAME) as stream:
+        while time.monotonic() < end:
+            block, _ = stream.read(wake.FRAME)
+            woke = detector.heard(block[:, 0])
+            if woke:
+                print(f"  WAKE   at {time.strftime('%H:%M:%S')} (score {detector.score:.2f})")
+            elif detector.score >= (config.WAKE_CHECK_THRESHOLD or 0.1):
+                print(f"  maybe  score {detector.score:.2f}")
+
+
+def cmd_wake(a):
+    """`wake test`: listen on the microphone and print each wake with its score.
+
+    Args:
+        a (argparse.Namespace): Parsed arguments with `action` and `seconds`.
+    """
+    from agent.senses import audio
+
+    if audio.paused():
+        sys.exit("The microphone is paused: python cli.py listen ... or turn on Mic in the dashboard.")
+    _test_wake(a.seconds)
+
+
+def _session3_parsers(sub) -> None:
+    """Register the Session 3 commands."""
+    p = sub.add_parser("say", help="speak a text with Kokoro")
+    p.add_argument("text", nargs="*")
+    p.add_argument("--voice", help=f"a Kokoro voice (default {config.TTS_VOICE}); see --voices")
+    p.add_argument("--local", action="store_true", help="play on this machine even if a dashboard tab listens")
+    p.add_argument("--voices", action="store_true", help="list the voices and exit")
+    p.set_defaults(fn=cmd_say)
+    p = sub.add_parser("wake", help="the wake word: test it live")
+    p.add_argument("action", choices=["test"])
+    p.add_argument("--seconds", type=float, default=60.0, help="how long to listen (default 60)")
+    p.set_defaults(fn=cmd_wake)
+
+
 def _session2_parsers(sub) -> None:
     """Register the Session 2 commands."""
     p = sub.add_parser("daemon", help="the always-on process")
@@ -476,7 +651,9 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve").set_defaults(fn=cmd_serve)
     sub.add_parser("stop").set_defaults(fn=cmd_stop)
-    sub.add_parser("dashboard").set_defaults(fn=cmd_dashboard)
+    p = sub.add_parser("dashboard")
+    p.add_argument("--no-daemon", action="store_true", help="do not start the daemon with the dashboard")
+    p.set_defaults(fn=cmd_dashboard)
     p = sub.add_parser("note")
     p.add_argument("--file")
     p.set_defaults(fn=cmd_note)
@@ -503,6 +680,7 @@ def main():
     p.add_argument("--fps", type=float, default=2)
     p.set_defaults(fn=cmd_record_screen)
     _session2_parsers(sub)
+    _session3_parsers(sub)
     sub.add_parser("smoke", add_help=False).set_defaults(
         fn=lambda a: sys.exit(subprocess.call([sys.executable, "scripts/smoke_test.py", *a.rest]))
     )

@@ -290,7 +290,8 @@ It got the audio in 1 s steps, as from the live microphone. Whisper took about 0
 3.9 s, because it also loads the model. Whisper made these errors:
 
 - "standoff" for "standup", and "F site" for "offsite"
-- "Kriya" for "Priya": Task 3 then answered "Kriya will send the deposit", and that question failed
+- A misheard name (the person who sends the deposit): Task 3 then answered with the wrong name, and that question
+  failed
 
 The asr eval on the same 10 clips:
 
@@ -703,6 +704,268 @@ and the daemon no longer runs twice on one runtime folder.
   (pid 44683), so this one exits` with exit code 0, so launchd does not start it again. The first heartbeat is
   written in one `BEGIN IMMEDIATE` transaction, so two daemons that start at the same moment cannot both win.
 
+## Session 3: voice, MCP and the wake word (2026-11-24)
+
+Branch `feature/session_3`, from `main` at `de0b96e`. Measured on the M4 (24 GB, macOS 27) with Python 3.13.3.
+
+### Pins added
+
+| What | Pin | How it was checked |
+| ---- | --- | ------------------ |
+| Kokoro TTS | `kokoro-onnx==0.6.1`, `phonemizer==3.6.0`, `espeakng-loader==0.2.4` | PyPI JSON, installed and run |
+| Kokoro model | `kokoro-v1.0.int8.onnx` (92.4 MB), `voices-v1.0.bin` (28.2 MB), release `model-files-v1.0` of thewh1teagle/kokoro-onnx | Downloaded and hashed; sizes match the release (it lists no digest) |
+| MCP SDK | `mcp==2.3.0` (official SDK, protocol revisions 2025-11-25 and 2026-07-28) | PyPI JSON, client and server run |
+| Wake-word features | `melspectrogram.onnx`, `embedding_model.onnx`, openWakeWord release v0.5.1 | Downloaded and hashed |
+| Wake-word classifier | `hey_jarvis_v0.1.onnx` (1.3 MB), the same openWakeWord release (added 2026-11-27, see below) | Downloaded and hashed |
+
+### Kokoro runs through ONNX, not MLX
+
+- The PyTorch package `kokoro` 0.9.4 needs Python < 3.13. The MLX path (`mlx-audio` 0.6.8) imports `misaki` for G2P,
+  and `misaki` 0.9.4 also needs Python < 3.13. `kokoro-onnx` installs and runs on 3.13.
+- kokoro-onnx uses the CPU unless `ONNX_PROVIDER` is set (or an accelerated onnxruntime is installed). We create the
+  session ourselves with `config.TTS_PROVIDERS = ["CPUExecutionProvider"]`, so the GPU stays free for Gemma.
+- Speed, warm, voice `af_heart`: int8 writes speech at a real-time factor of 0.11 (20 characters in 0.2 s), the
+  full-precision file at 0.23. Through Whisper both had the same word error rate on 6 sentences x 3 voices; most
+  "errors" were numbers written as digits ("315" for "three fifteen"), so the intelligibility eval must normalize
+  numbers. int8 is the default.
+- After a few seconds idle, the first sentence takes longer, and more so when it is long (52 characters: 0.35 to
+  0.45 s). The first spoken piece is cut at a comma when it is over `TTS_FIRST_CHUNK_CHARS` (60).
+- `config.PRONUNCIATIONS` gives Kokoro the IPA of a word that espeak-ng says wrong. It held "Sanjaya" (espeak:
+  "SAN-jay-uh") while that was the wake word; it is empty now.
+
+### Playback
+
+- In the dashboard tab (Web Audio, chunks pushed over Server-Sent Events): first sound 0.65 to 0.88 s after the text
+  arrived; Stop silenced it 61 ms after the stop event (including the 30 ms fade).
+- On this machine: macOS `afplay` needs about 1.1 s per file on top of its length (0.3 s of sound: 1.4 s), which
+  leaves a gap between sentences. One sounddevice (PortAudio) stream starts in about 50 ms, so it is the portable
+  default of the `play_audio` hook. Stop on this machine: 140 ms, most of it the 130 ms output latency of the
+  Bluetooth speaker in use (an Echo); `abort()` would block for another 130 ms, so stop() ends the stream at the next
+  callback instead.
+- Speech from another process (`cli.py say`) reaches the dashboard tab: the tab's heartbeat file picks the route.
+
+### MCP
+
+- Client: `mcp.Client(StdioServerParameters(...))` or `Client(streamable_http_client(url, http_client=httpx2.AsyncClient(headers=...)))`.
+  The session is opened and closed in one asyncio task per server (anyio cancel scopes must exit in the task that
+  entered them); calls reach it through a queue.
+- A stdio server gets only a safe part of the client's environment (`get_default_environment()`: HOME, PATH...).
+  An environment variable the agent sets does not reach it, so the reminders server takes its file as `--db`.
+- `MCPServer` sends a tool's whole docstring as its description unless `description=` is given; the reminders tools
+  give one line, for the small model. An exception inside a tool reaches the client as "Error executing tool X";
+  `ToolError` keeps its message, so the model can correct the call.
+- Task 6 with Gemma 4 E4B, typed (no voice yet), reminders tools offered by `tools.select()`: "Remind me to call
+  <name> in 2 minutes" -> `add_reminder(in_minutes=2, text="Call <name>")`; "Set a reminder for 16:30 to send the slides"
+  -> `add_reminder(at="16:30", ...)`; "What time is it?" -> `get_time`. Each turn took 6 to 10 s: the step after a
+  tool result runs with thinking on (the Gemma 4 quirk of Session 1), so it is far over the 2.5 s reply budget.
+- Due reminders: the daemon's watcher calls `due_reminders`, announces each one (feed, notification, speech) and
+  then `complete_reminder`. Checked with a stubbed voice and notification; the same reminder is not announced twice.
+
+### The first wake word, "Hey Sanjaya" (2026-11-24 to 2026-11-26, removed)
+
+The first wake word was a custom openWakeWord classifier trained on this Mac (Kokoro clips, near misses, 2,000 h of
+negative features, and 21 of the user's own clips). The trainer and its notes are in Git history at `902fc86`
+(`scripts/train_wake_word.py`, `scripts/wakeword/`, `docs/WAKE_WORD.md`). On 2026-11-27 the user found it unreliable,
+and it was replaced by openWakeWord's pretrained "hey jarvis" model (below). What still holds:
+
+- Our 3-model streaming code (`agent/voice/wake.py`) gives the same scores as the openwakeword package: largest
+  difference 1.2e-6 over 116 frames. The two feature models did not change.
+- The Sanjaya models: false wakes per hour on openWakeWord's 10.7 h validation features were 1.12 (v1, threshold 0.5),
+  0.28 (v1, 0.9) and 0.65 (`echo2`, the installed one, 0.9). Under the agent's echo the synthetic `echo_miss_rate`
+  was 0.917 (v1) and 0.500 (`echo2`).
+
+### Session 3 evals, first runs (2026-11-25, E4B, synthetic cases)
+
+The thresholds were set from the approved plan before the first run (`config.THRESHOLDS`).
+
+| Eval | Result | Threshold |
+| ---- | ------ | --------- |
+| `tts` | first audio p50 0.35 s, p95 0.45 s; WER 0.038 (10 sentences); real-time factor 0.12 | p95 <= 0.8 s PASS, WER <= 0.10 PASS |
+| `voice_stop` | p95 153 ms; this machine 147 ms (Bluetooth speaker), dashboard tab 62 ms | <= 300 ms PASS |
+| `wake` ("Hey Sanjaya", since replaced) | missed 1 of 19 (the OS voice); 1 false wake ("Sanjaya was the narrator...") in 4.6 min = 13 per hour | miss <= 0.10 PASS; false wakes per hour <= 0.5 **FAIL** |
+| `proactive` | false alerts 0, missed 0, alert names the test 100% (after the change below) | PASS, PASS |
+| `skills` | fires 100% when it should, 0% when it should not; selection offered the skill 100% | PASS, PASS |
+| `mcp_select` | right tool 85% with 5, 20 and 40 tools all offered; 80% with the top 5 of 40; the right tool was in the top 5 in 95% | top-5 of 40 >= 0.80 PASS |
+| `task5` | failure spoken at the right screen in all 3 failing sessions; false alerts 0; no repeats; 0.83 model calls per screen | PASS, PASS |
+| `task6` | 6 of 6 reminders with the right text and time; 8.1 s per turn (Whisper + Gemma with one tool call) | >= 0.80 PASS |
+
+- **The wake false-wake rate fails, and we keep the threshold.** One false wake in 4.6 minutes is 13 per hour; the
+  word is the name alone, said by one held-out voice. On openWakeWord's 10.7 h validation audio the same model makes
+  0.28 per hour. Both numbers are true; the short synthetic set cannot show a rate under 13 per hour
+  without zero false wakes. An hour of the user's own normal talk (`evals add wake ... --wakes 0`) settles it.
+- **`mcp_select` did not degrade with more tools.** The same three prompts fail at 5, 20 and 40 tools ("what changed
+  in my repo", directions, an email draft): the model answered without a tool or chose a near neighbor. The top-5
+  selection lost one more (the file tool was not among the 5 of 40). The brief expected accuracy to fall with more tools;
+  with E4B and this catalog it did not. A run took 341 s, mostly the 40-tool requests (about 3,000 tokens of schemas).
+- **Task 5: the first version let the model decide, and it raised false alerts.** The screen check asked for
+  `alert: true/false`. Gemma said true for a script's `ModuleNotFoundError` traceback: proactive false alerts 0.143,
+  task5 false alerts 0.20. Now the model reports `program` and `failed_tests` (names), and the code alerts only when
+  the list is not empty: 0 false alerts in both evals, nothing missed. This is the agent's design, not the threshold,
+  that changed. Two tests cover the rule (`tests/test_mcp.py`, `ScreenCheck`).
+- **One label was wrong.** The jest screen's label named the file (`cart`) instead of the failing test ("adds two
+  items"), which the model named correctly. The label is fixed in `evals/synthetic/alerts.py`, with a note.
+- `cli.py smoke`: ALL PASS, including the new `voice` (Kokoro speech that Gemma transcribes) and `mcp` (the reminders
+  server over stdio). `cli.py doctor`: all good.
+
+### Barge-in by wake word, live in the dashboard (2026-11-25)
+
+Measured with the "Hey Sanjaya" model; the code changes below still apply. The echo numbers of "Hey Jarvis" are in the
+next section.
+
+The user tried barge-in in the dashboard (Voice in the tab, no headphones): it worked sometimes. The event log showed
+two replies of about a minute (28 and 23 sentences) where "Hey Sanjaya" fired only at the end, or not at all (the
+Stop button ended it). The cause is the agent's own voice in the microphone. The user's 6 held-out clips, with
+Kokoro speech mixed in at a level relative to the user's voice (the trainer's `usable_clips()`):
+
+| Agent's voice in the mic | Wake scores of the 6 clips |
+| ------------------------ | -------------------------- |
+| none | 0.976 to 0.979: all wake |
+| 25% of the user's level | 3 of 6 wake; the others fall to about 0.001 |
+| 50% | 1 of 6 wakes |
+| 100% or more | none wake |
+
+- The score collapses instead of dropping a little, so a lower threshold while the agent speaks cannot help. The
+  model never saw speech over speech in training.
+- What the code changed: spoken turns ask for one to three plain sentences (`brain.SPOKEN`), so a reply rarely runs
+  for a minute; only one dashboard tab plays the voice (two tabs played every reply twice, so twice the echo); the
+  Stop button and key S always work.
+- With headphones there is no echo, and barge-in by wake word behaves as in the table's first row.
+- Options for speaking over the agent without headphones: retrain the wake model with Kokoro speech mixed in as
+  background (tried: better under echo, more false wakes), or capture the microphone in the browser with `echoCancellation`, which removes the
+  tab's own audio before the wake detector hears it (not built).
+
+### Spoken replies read markdown aloud (2026-11-25)
+
+Replies in the chat style ("**North Park**", bullets, emoji, tables) went to Kokoro as written, and espeak read the
+symbols. `tts.speakable()` now turns a reply into plain sentences before it is cut into chunks (each list item ends
+with a full stop, so it gets a pause), and spoken turns ask the model for plain speech. `voice.say` keeps the text as
+written for the dashboard; `voice.chunk` holds what was said. Checked in a test dashboard (separate `AGENT_RUNTIME`):
+"**Testing** the voice", an emoji and a two-item list were spoken as "Testing the voice.", "one." and "two."
+- `task6` now sends `spoken=True`, as a dashboard voice turn does. Rerun with E4B: success 1.000 (text and time
+  1.000), 7.5 s per turn (8.1 s before), so the plain-speech instruction did not hurt the tool call.
+
+### The wake word is now "Hey Jarvis" (2026-11-27)
+
+The user found "Hey Sanjaya" unreliable and chose "Jarvis". openWakeWord ships a pretrained `hey_jarvis` classifier in
+release v0.5.1, beside the two feature models that we already pin, so nothing is trained on this machine.
+
+- `hey_jarvis_v0.1.onnx`: input `x.1` of shape (1, 16, 96), output (1, 1), the same as our classifier, so
+  `agent/voice/wake.py` runs it without a change. sha256 `94a13cfe...0d2cb`, in `agent/pins.py` (group `wake`).
+- Its model card (`docs/models/hey_jarvis.md` upstream): about 200,000 synthetic clips from WaveGlow (LibriTTS) and
+  VITS (VCTK) voices, with noise and room reverb; it warns that "jarvis" alone may also wake it. The release is from
+  2023-09-02, before Kokoro, so the Kokoro voices of the eval are new to it.
+- Kokoro, 7 voices, 0.5 s of room tone on each side: "Hey Jarvis." and "Hey Jarvis, what time is it?" score 0.993
+  to 0.999. "Harvey said the jar is full" scores at most 0.30, "I saw Travis on Sunday" at most 0.12. "Hey Jervis"
+  wakes it (0.89 to 0.998).
+- False wakes on openWakeWord's 10.7 h validation features, live detector (2 s quiet time):
+
+  | Threshold | 0.5 | 0.7 | 0.8 | 0.9 | 0.95 |
+  | --------- | --- | --- | --- | --- | ---- |
+  | False wakes per hour | 0.47 | 0.47 | 0.47 | 0.37 | 0.28 |
+
+  `config.WAKE_THRESHOLD` is 0.5 (openWakeWord's default): a higher one buys little and loses clips said over the
+  agent's echo (some score 0.96).
+- Wake eval, synthetic cases rebuilt with the new phrase and near misses (48 clips, 5.1 min without the phrase):
+
+  | Metric | Result | Threshold |
+  | ------ | ------ | --------- |
+  | `miss_rate` | 0.000 (19 of 19 woke, the OS voice included) | <= 0.10 PASS |
+  | `echo_miss_rate` | 0.333 (4 of 12 missed, all at 50% echo; every 25% clip woke) | none |
+  | `false_wakes` | 2, both "Jarvis was the butler in the old films." (the name alone, scores 0.89 and 0.996) | |
+  | `false_wakes_per_hour` | 23.3 | <= 0.5 **FAIL** |
+
+  No false wake on the ordinary talk, the Task 3 conversation or the agent's voice alone. The failure is the name
+  without "hey", which the model card says can wake it. The eval threshold and the case stay as they are.
+- The example names changed the same day (Ravi to Mike, Priya to Emily, Hyderabad to Chicago, the user's choice), so
+  the synthetic cases were rebuilt and run again on E4B: `cli.py smoke` ALL PASS (Kokoro says "Remind me to call Mike
+  at 4."); `asr` WER 0.044 (Whisper 0.018); `tts` WER 0.038, first audio p95 0.59 s; `task3` accuracy 1.0; `task6`
+  success 1.0 at 8.97 s per turn. The wake numbers above are from this rebuild.
+- Not measured yet: the user's own voice. Check it with `python cli.py wake test`, then add recordings with
+  `python cli.py evals add wake`.
+
+### The user's voice, and the Whisper check (2026-11-27)
+
+The user said "Hey Jarvis" 5 times, about 2 s apart, recorded at once on three microphones (the MacBook Air
+microphone, which is the default input; a Yeti Nano; a C922 webcam). The recordings stayed in a scratch folder and
+were deleted.
+
+- The classifier alone: **0 of 15 woke** at 0.5. Peak scores per phrase: MacBook 0.12, 0.47, 0.15, 0.39, under
+  0.05; Yeti 0.15, 0.17, 0.06, 0.49, 0.11; C922 0.13, 0.43, 0.47, 0.42, 0.14. The level is not the cause: the
+  synthetic positives still score 0.99 to 1.00 at -30 dB. The model learned from synthetic voices only.
+- Whisper (warm, 2 s clips, 0.9 s each) heard "Hey Jarvis" 4 of 5 times and "Hey Cervis" once. Over the whole
+  recording it heard "Hi Jarvis".
+- Second stage added: a score from `WAKE_CHECK_THRESHOLD` (0.1) sends the last `WAKE_CHECK_S` (2 s) to Whisper,
+  0.3 s after the first "maybe" frame, once per phrase. A word with a difflib ratio of `WAKE_NAME_SIMILARITY` (0.7)
+  to "jarvis" or more wakes it. At 0.66 the eval's "Hey Travis" clips woke it 3 times ("Travis" and "Cervis" are
+  both 0.67), so 0.7 it is.
+- The same recordings through the two stages: each phrase alone (quiet time 0.8 s, so the 2 s gaps do not hide one):
+  MacBook 4 of 5, Yeti 3 of 5, C922 3 of 5, **10 of 15** in all. With the live settings (2 s quiet time after a
+  wake) the first phrase woke on every microphone.
+- A wake through the second stage comes about 1.2 s after the phrase ends (0.3 s delay and Whisper), over the 0.3 s
+  `wake` budget. A score of 0.5 or more still wakes at once.
+- Wake eval, synthetic cases (48 clips, 5.1 min without the phrase), before / after:
+
+  | Metric | Classifier only | With the Whisper check | Threshold |
+  | ------ | --------------- | ---------------------- | --------- |
+  | `miss_rate` | 0.000 | 0.000 | <= 0.10 PASS |
+  | `echo_miss_rate` | 0.333 | **0.000** | none |
+  | `false_wakes` | 2 | 2 (the same: "Jarvis was the butler in the old films.") | |
+  | `false_wakes_per_hour` | 23.3 | 23.4 | <= 0.5 **FAIL** (as before) |
+
+- `cli.py smoke`: ALL PASS. Unit tests cover the gate, the name check and the conversation without a model.
+- Conversation mode (a follow-up without the wake word after the reply has played) is checked by unit tests only:
+  the tab's `voice.ended` and this machine's end of playback, the follow-up trigger, and a silent follow-up that ends
+  quietly. Not yet tried with the live microphone.
+
+### The agent's voice is now `am_michael` (2026-11-27)
+
+The user chose a male voice: `config.TTS_VOICE` changed from `af_heart` (US female) to `am_michael` (US male), one of
+the 54 voices in `voices-v1.0.bin`. `python cli.py say --local` played it. The wake eval mixes the agent's own voice in
+as echo, so its synthetic cases were rebuilt with the new voice.
+
+| Metric | `af_heart` | `am_michael` | Threshold |
+| ------ | ---------- | ------------ | --------- |
+| `tts` first audio p95 | 0.59 s | 0.54 s | <= 0.8 PASS |
+| `tts` WER | 0.038 | 0.038 | <= 0.10 PASS |
+| `tts` real-time factor | 0.151 | 0.122 | |
+| `wake` miss_rate | 0.000 | 0.000 | <= 0.10 PASS |
+| `wake` echo_miss_rate | 0.000 | 0.167 (2 of 12, both at 50% echo: `am_echo` and `hf_beta`) | none |
+| `wake` false_wakes_per_hour | 23.4 | 23.0 (the same 2 "Jarvis was the butler..." clips) | <= 0.5 FAIL (as before) |
+
+The agent's voice alone still never wakes it, and Whisper hears the new voice as well as the old one (WER unchanged).
+
+### A reminder the agent said it set, but never set (2026-11-28)
+
+In a voice conversation on Gemma 4 E4B, the agent said "I have set a reminder for 7:15 am", and nothing fired:
+`reminders.sqlite` was empty and the event log held no tool call in any of the 4 turns. Three causes:
+
+| Turn | Heard | `add_reminder` offered? | The model |
+| ---- | ----- | ----------------------- | --------- |
+| 1 | "remind me… in two hours" | yes | asked for the time instead of `in_minutes: 120` |
+| 2 | "That name is E.S.T." | no | asked again |
+| 3 | "for 7.15 am." | yes | said "I will set a reminder for 7:15", with no call |
+| 4 | "Sure." | no | said "I have set a reminder", with no call |
+
+1. `tools.select()` ranked the current message only, so a follow-up matched no reminder tool. Now
+   `brain.select_tools()` also ranks the last `config.TOOL_CONTEXT_TURNS` (3) user messages plus the message, and
+   interleaves the two rankings. On the embedding server, with the 4 real messages, `add_reminder` is offered in all 4
+   turns (before: turns 1 and 3).
+2. The system prompt now says to call the tool in the same reply when it has enough, never to say it did or will do
+   something without the call, and that "in two hours" is enough. Replayed against the live model (add_reminder at
+   `confirm`, 2 runs per turn), turn 1 called `add_reminder(in_minutes=120)` and turns 3 and 4 called
+   `add_reminder(at="07:15")`, 6 of 6.
+3. A reply that claims an action (`brain.CLAIM`: "I have/I've/I will/I'll" + set, save, add, delete, send…) in a turn
+   with no tool call gets one retry with `brain.NO_CALL_NOTE`. A second claim becomes `brain.NO_CALL_REPLY`. With the
+   old tool list forced on turn 4, the model claimed "I have set a reminder" 3 of 3 times and the guard caught each. On
+   the retry it called `save_note`, the only tool near the request, and in 2 of 3 runs it then repeated `save_note`
+   until the step limit ("Stopped after too many tool steps."). With the tool selection fix that list no longer comes up.
+   After a real, approved call, "did you set the reminder?" got "Yes, I set a reminder for 7:15…" with no new call and
+   no retry (2 of 2): the simple past "I set" is not a claim on purpose, because it is how the model reports an
+   earlier turn.
+
+Not measured: the task6 eval and a live spoken run after the change. The user's `add_reminder` is still at the
+default tier `confirm`, so a call waits for approval in the chat before the reminder exists.
+
 ## Not verified yet
 
 - Real use: the evals run on **synthetic** cases (macOS `say` voices, rendered screenshots, hand-written tool
@@ -717,3 +980,11 @@ and the daemon no longer runs twice on one runtime folder.
   A memory leak of a few MB per hour shows only over 3 hours or more.
 - The voice button of the dashboard chat with a real microphone: a unit test covers it with a mocked microphone. The
   picture and the daily brief in the chat were tried in the dashboard with E4B.
+- Session 3: the voice in a Google Meet tab share (the user checks it on a second device).
+- Session 3: the Talk button and the wake loop with a real microphone in the dashboard; the wake eval on new
+  recordings of the user's voice and an hour of normal talk; the wake word under a running Meet call.
+- Session 3: Task 6 by voice end to end (wake word, Whisper, the reminder spoken when due by the launchd daemon); the
+  daemon must be reinstalled first (`cli.py daemon install`) to run the reminder watcher.
+- Session 3: the E2B tier on the Session 3 evals (run with `--tier e2b`: it restarts the language model).
+- Session 3: a remote MCP server over HTTP with a real API key; the HTTP path was written to the SDK's documented API
+  but only stdio servers ran.
