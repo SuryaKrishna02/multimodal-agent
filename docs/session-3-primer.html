@@ -104,6 +104,9 @@ figcaption { font-size: 22px; color: var(--muted); margin-top: 12px; }
   opacity: 0; visibility: hidden; transition: opacity 0.15s;
 }
 .term:hover::after, .term:focus::after { opacity: 1; visibility: visible; }
+/* In slide mode a script places one tooltip element inside the slide (see "Jargon tooltips" in the script). */
+body.tips-js:not(.flow) .term::after { display: none; }
+.slide > #term-tip { position: absolute; z-index: 20; width: max-content; max-width: 560px; padding: 14px 18px; border-radius: 6px; background: var(--ink); color: var(--bg); font-size: 22px; line-height: 1.4; font-weight: 400; pointer-events: none; }
 
 /* Steps inside a slide */
 .step { opacity: 0; visibility: hidden; transition: opacity 0.25s ease; }
@@ -609,9 +612,6 @@ body.flow .next-cards.three { grid-template-columns: 1fr; }
 #s-tts-walk .split-ex table.t td.n { text-align: left; }
 #s-tts-walk .split-ex code { font-size: 17px; }
 #s-tts-walk .split-note { margin: 4px 0 0; font-size: 18px; line-height: 1.3; }
-/* Jargon tooltips: sims.js places one element inside the slide. The flow layout keeps the template's ::after. */
-body.tips-js:not(.flow) .term::after { display: none; }
-.slide > #term-tip { position: absolute; z-index: 20; width: max-content; max-width: 560px; padding: 14px 18px; border-radius: 6px; background: var(--ink); color: var(--bg); font-size: 22px; line-height: 1.4; font-weight: 400; pointer-events: none; }
 </style>
 </head>
 <body>
@@ -1380,6 +1380,43 @@ spoken "Reminder: Call Mike."</pre></div>
   const start = parseInt(location.hash.slice(1), 10);
   show(start ? start - 1 : 0);
 })();
+
+/* ---------- Jargon tooltips: keep each one inside the slide ---------- */
+// The CSS ::after tooltip opens from the left of the word, downward. Near the right or the bottom of the slide,
+// the slide cuts it off (12 of 23 tooltips in the Session 48 deck). In slide mode, one element replaces it,
+// placed inside the 1920 by 1080 slide. The flow layout (narrow screens) keeps the ::after.
+(function () {
+  const PAD = 24, GAP = 10; // slide pixels: the space to the slide edge, and between the word and the tooltip
+  const tip = document.createElement('div');
+  tip.id = 'term-tip';
+  tip.setAttribute('role', 'tooltip');
+  document.body.classList.add('tips-js');
+  let on = null;
+  function hide() { if (on) { tip.remove(); on = null; } }
+  function show(t) {
+    const slide = t.closest('.slide');
+    if (!slide || document.body.classList.contains('flow')) return;
+    on = t;
+    tip.textContent = t.dataset.def;
+    slide.appendChild(tip);
+    // Client rects are scaled with the deck; offset sizes are in slide pixels.
+    const box = slide.getBoundingClientRect(), s = box.width / slide.offsetWidth;
+    const parts = t.getClientRects(), first = parts[0], last = parts[parts.length - 1];
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    let y = (last.bottom - box.top) / s + GAP;
+    if (y + h > slide.offsetHeight - PAD) y = (first.top - box.top) / s - GAP - h; // no room below: put it above
+    const x = (first.left - box.left) / s;
+    tip.style.left = Math.max(PAD, Math.min(x, slide.offsetWidth - PAD - w)) + 'px';
+    tip.style.top = Math.max(PAD, y) + 'px';
+  }
+  const termOf = e => (e.target.closest ? e.target.closest('.term') : null);
+  document.addEventListener('mouseover', e => { const t = termOf(e); if (t && t !== on) show(t); else if (!t) hide(); });
+  document.addEventListener('focusin', e => { const t = termOf(e); if (t) show(t); });
+  document.addEventListener('focusout', hide);
+  document.addEventListener('keydown', e => { if (e.key !== 'Tab') hide(); });
+  window.addEventListener('hashchange', hide);
+  window.addEventListener('resize', hide);
+})();
 </script>
 
 <script>
@@ -1723,43 +1760,6 @@ const SIM = {
         e.message.split('\n').map(x => `<li class="bad"><code>${SIM.esc(x)}</code></li>`).join('');
     }
   }, 'rem');
-})();
-
-/* ---------- Jargon tooltips: keep each one inside the slide ---------- */
-// The template draws a .term tooltip with ::after, from the left of the word down. Near the right or the bottom
-// of the slide, the slide cuts it off. In slide mode, one element replaces it, placed inside the 1920 by 1080
-// slide. The flow layout (narrow screens) keeps the template's ::after.
-(function () {
-  const PAD = 24, GAP = 10; // slide pixels: the space to the slide edge, and between the word and the tooltip
-  const tip = document.createElement('div');
-  tip.id = 'term-tip';
-  tip.setAttribute('role', 'tooltip');
-  document.body.classList.add('tips-js');
-  let on = null;
-  function hide() { if (on) { tip.remove(); on = null; } }
-  function show(t) {
-    const slide = t.closest('.slide');
-    if (!slide || document.body.classList.contains('flow')) return;
-    on = t;
-    tip.textContent = t.dataset.def;
-    slide.appendChild(tip);
-    // Client rects are scaled with the deck; offset sizes are in slide pixels.
-    const box = slide.getBoundingClientRect(), s = box.width / slide.offsetWidth;
-    const parts = t.getClientRects(), first = parts[0], last = parts[parts.length - 1];
-    const w = tip.offsetWidth, h = tip.offsetHeight;
-    let y = (last.bottom - box.top) / s + GAP;
-    if (y + h > slide.offsetHeight - PAD) y = (first.top - box.top) / s - GAP - h; // no room below: put it above
-    const x = (first.left - box.left) / s;
-    tip.style.left = Math.max(PAD, Math.min(x, slide.offsetWidth - PAD - w)) + 'px';
-    tip.style.top = Math.max(PAD, y) + 'px';
-  }
-  const termOf = e => (e.target.closest ? e.target.closest('.term') : null);
-  document.addEventListener('mouseover', e => { const t = termOf(e); if (t && t !== on) show(t); else if (!t) hide(); });
-  document.addEventListener('focusin', e => { const t = termOf(e); if (t) show(t); });
-  document.addEventListener('focusout', hide);
-  document.addEventListener('keydown', e => { if (e.key !== 'Tab') hide(); });
-  window.addEventListener('hashchange', hide);
-  window.addEventListener('resize', hide);
 })();
 </script>
 </body>
